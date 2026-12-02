@@ -1,35 +1,19 @@
 import { routeParams } from "@/lib/api/params";
 import { parseBody } from "@/lib/api/validate";
-import { badRequest, ok, serverError } from "@/lib/api/response";
+import { ok, serverError } from "@/lib/api/response";
 import { requireAuth } from "@/lib/auth/supabase";
 import { requireEventAdmin } from "@/lib/auth/rbac";
 import { prisma } from "@/lib/db/prisma";
 import { writeAuditLog } from "@/lib/services/events/audit";
+import {
+  categoryWithChairInclude,
+  ensureTrackChairRole,
+  resolveCategoryChairInput,
+  serializeCategory,
+} from "@/lib/services/events/categories";
 import { categorySchema } from "@/lib/validators/events";
 
 type Ctx = { params: Promise<{ orgId: string; eventId: string }> };
-
-function serializeCategory(c: {
-  id: string;
-  orgId: string;
-  eventId: string;
-  name: string;
-  chairUserId: string | null;
-  sortOrder: number;
-  createdAt: Date;
-  updatedAt: Date;
-}) {
-  return {
-    id: c.id,
-    orgId: c.orgId,
-    eventId: c.eventId,
-    name: c.name,
-    chairUserId: c.chairUserId,
-    sortOrder: c.sortOrder,
-    createdAt: c.createdAt.toISOString(),
-    updatedAt: c.updatedAt.toISOString(),
-  };
-}
 
 export async function GET(request: Request, context: Ctx) {
   try {
@@ -46,11 +30,18 @@ export async function GET(request: Request, context: Ctx) {
 
     const categories = await prisma.category.findMany({
       where: { eventId, orgId },
+      include: categoryWithChairInclude,
       orderBy: { sortOrder: "asc" },
     });
 
     // Track chairs' identities are for organisers only.
-    return ok(categories.map((c) => (isAdmin ? serializeCategory(c) : { ...serializeCategory(c), chairUserId: null })));
+    return ok(
+      categories.map((c) =>
+        isAdmin
+          ? serializeCategory(c)
+          : { ...serializeCategory(c), chairUserId: null, chair: null },
+      ),
+    );
   } catch (error) {
     console.error("GET /categories", error);
     return serverError();
@@ -70,22 +61,30 @@ export async function POST(request: Request, context: Ctx) {
     const parsed = parseBody(categorySchema, json);
     if (!parsed.success) return parsed.response;
 
-    if (parsed.data.chairUserId) {
-      const chair = await prisma.user.findUnique({
-        where: { id: parsed.data.chairUserId },
-      });
-      if (!chair) return badRequest("chairUserId does not match a known user");
-    }
+    const chairResult = await resolveCategoryChairInput(parsed.data);
+    if (!chairResult.ok) return chairResult.response;
 
     const category = await prisma.category.create({
       data: {
         orgId,
         eventId,
         name: parsed.data.name,
-        chairUserId: parsed.data.chairUserId ?? null,
+        chairUserId: chairResult.chairUserId ?? null,
         sortOrder: parsed.data.sortOrder ?? 0,
       },
+      include: categoryWithChairInclude,
     });
+
+    if (category.chairUserId) {
+      await ensureTrackChairRole({
+        orgId,
+        eventId,
+        categoryId: category.id,
+        chairUserId: category.chairUserId,
+        actorId: auth.ctx.user.id,
+        invited: chairResult.invited,
+      });
+    }
 
     await writeAuditLog({
       orgId,
@@ -97,9 +96,17 @@ export async function POST(request: Request, context: Ctx) {
       after: serializeCategory(category),
     });
 
-    return ok(serializeCategory(category), 201);
+    return ok(
+      {
+        ...serializeCategory(category),
+        ...(chairResult.invited ? { chairInvited: true } : {}),
+      },
+      201,
+    );
   } catch (error) {
     console.error("POST /categories", error);
-    return serverError();
+    return serverError(
+      error instanceof Error ? error.message : "Internal server error",
+    );
   }
 }

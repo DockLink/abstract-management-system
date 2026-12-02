@@ -3,6 +3,7 @@ import { ok, serverError } from "@/lib/api/response";
 import { requireAuth } from "@/lib/auth/supabase";
 import { prisma } from "@/lib/db/prisma";
 import { mySubmissionsQuerySchema } from "@/lib/validators/submissions";
+import { canSubmitterEdit } from "@/lib/services/submissions/edit-window";
 import { derivePortalState } from "@/lib/services/events/portal-state";
 import { serializeSubmission } from "@/lib/services/submissions/serialize";
 
@@ -55,6 +56,13 @@ export async function GET(request: Request) {
       prisma.submission.count({ where }),
     ]);
 
+    // EVT-10 personal extensions, to work out what the user may still edit.
+    const extensions = await prisma.deadlineExtension.findMany({
+      where: { submitterUserId: auth.ctx.user.id, extendsUntil: { gt: new Date() } },
+      select: { eventId: true },
+    });
+    const extendedEvents = new Set(extensions.map((e) => e.eventId));
+
     const items = submissions.map((s) => {
       const portalState = derivePortalState(s.event);
       const isAccepted = s.status === "ACCEPTED" || s.status === "CONFIRMED";
@@ -80,8 +88,14 @@ export async function GET(request: Request) {
         submissionTypeName: s.submissionType.name,
         categoryName: s.category?.name ?? null,
         // SUB-16 actions
-        canEdit: portalState.canSubmit && ["DRAFT", "REVISIONS_REQUESTED"].includes(s.status),
+        canEdit: canSubmitterEdit({
+          status: s.status,
+          revisionDueAt: s.revisionDueAt,
+          callIsOpen: portalState.canSubmit,
+          hasExtension: extendedEvents.has(s.eventId),
+        }),
         canWithdraw: ["DRAFT", "SUBMITTED"].includes(s.status),
+        // The CTA only appears once the decision is released (status moves on release).
         registerCta: isAccepted
           ? {
               label: "Register now",

@@ -86,6 +86,12 @@ export type CategoryDto = {
   eventId: string;
   name: string;
   chairUserId: string | null;
+  chair?: {
+    id: string;
+    email: string;
+    fullName: string | null;
+  } | null;
+  chairInvited?: boolean;
   sortOrder: number;
   createdAt: string;
   updatedAt: string;

@@ -11,8 +11,6 @@ import {
   Pencil,
   Plus,
   Ticket,
-  CheckCircle2,
-  XCircle,
 } from "lucide-react";
 import {
   Dialog,
@@ -52,7 +50,13 @@ const STATUS_COPY: Record<string, string> = {
   WITHDRAWN: "Withdrawn by the author. It won't be reviewed.",
 };
 
-const DECIDED = new Set(["ACCEPTED", "CONFIRMED", "REJECTED", "WAITLISTED"]);
+const DECIDED = new Set(["ACCEPTED", "CONFIRMED", "REJECTED", "WAITLISTED", "REVISIONS_REQUESTED"]);
+
+/** DEC-07: revisions can be edited until the revision deadline set at release. */
+function revisionWindowOpen(sub: SubmissionDto): boolean {
+  if (sub.status !== "REVISIONS_REQUESTED") return false;
+  return !sub.revisionDueAt || Date.now() <= new Date(sub.revisionDueAt).getTime();
+}
 
 export function SubmitterDashboard({
   orgId,
@@ -90,8 +94,8 @@ export function SubmitterDashboard({
   const base = `/api/v1/orgs/${orgId}/events/${eventId}`;
   const portal = `/${orgSlug}/${eventSlug}`;
 
-  const loadSubmissions = useCallback(async () => {
-    setLoading(true);
+  // Fetch without touching `loading` first, so the mount effect sets no state synchronously.
+  const fetchSubmissions = useCallback(async () => {
     try {
       const res = await apiFetch<{ data: SubmissionDto[] }>(`${base}/submissions`);
       if (res.ok) {
@@ -105,9 +109,14 @@ export function SubmitterDashboard({
     }
   }, [base]);
 
+  const loadSubmissions = useCallback(async () => {
+    setLoading(true);
+    await fetchSubmissions();
+  }, [fetchSubmissions]);
+
   useEffect(() => {
-    void loadSubmissions();
-  }, [loadSubmissions]);
+    void fetchSubmissions();
+  }, [fetchSubmissions]);
 
   async function viewVersions(sub: SubmissionDto) {
     setVersionSub(sub);
@@ -232,7 +241,7 @@ export function SubmitterDashboard({
       ) : (
         <ul className="space-y-4">
           {submissions.map((sub) => {
-            const editable = ["DRAFT", "REVISIONS_REQUESTED"].includes(sub.status);
+            const editable = sub.status === "DRAFT" || revisionWindowOpen(sub);
             const canWithdraw = ["DRAFT", "SUBMITTED"].includes(sub.status);
             const accepted = sub.status === "ACCEPTED";
             const decided = DECIDED.has(sub.status);
@@ -282,7 +291,9 @@ export function SubmitterDashboard({
                       <p className="font-semibold">Revisions requested by the committee.</p>
                       {sub.revisionDueAt ? (
                         <p className="text-xs text-amber-800 dark:text-amber-300 mt-0.5">
-                          Please submit your revised abstract before {formatLongDate(sub.revisionDueAt)}.
+                          {revisionWindowOpen(sub)
+                            ? `Please submit your revised abstract by ${formatLongDateTime(sub.revisionDueAt)}. It will go back to the same reviewers.`
+                            : `The revision deadline (${formatLongDateTime(sub.revisionDueAt)}) has passed. Contact the organisers if you need more time.`}
                         </p>
                       ) : null}
                     </div>

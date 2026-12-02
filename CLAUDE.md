@@ -8,8 +8,9 @@ Next.js (App Router, TypeScript), Supabase (Postgres, Auth, Storage, RLS), Tailw
 Package manager: **yarn only**. Never run npm or pnpm, and never create package-lock.json.
 
 ## Status
-- DONE: Module 1 (Event setup), Module 2 (Submission), Module 3 (Review)
-- TODO: Module 4 (Decisions), Module 5 (Ticketing), cross-cutting GEN-*, frontend polish
+- DONE: Module 1 (Event setup), Module 2 (Submission), Module 3 (Review), Module 4 (Decisions)
+- Module 4 → Module 5 hand-off: call `onPresenterRegistrationPaid()` (lib/services/decisions/flagging.ts) when a registration is marked paid (DEC-09 / TKT-11)
+- TODO: Module 5 (Ticketing), cross-cutting GEN-*, frontend polish
 
 ## Hard rules
 1. Every table has org_id (and event_id if event-level). Every table has RLS. New migration = new RLS policies + a test proving org B cannot read org A.

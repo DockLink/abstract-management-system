@@ -74,7 +74,22 @@ export interface DecisionBoardRow {
   slotResponse: SlotResponse | null;
   slotRespondedAt: string | null;
   isUnregistered: boolean;
+  /** DEC-08: this declined slot has already been offered to a waitlisted abstract. */
+  slotFilled: boolean;
   registrationFlaggedAt: string | null;
+}
+
+/**
+ * DEC-09: an accepted (not yet confirmed) abstract is unregistered once the
+ * registration due date has passed or it has been flagged. Confirmed,
+ * withdrawn and other statuses never count.
+ */
+export function isUnregistered(
+  status: SubmissionStatus,
+  registrationFlaggedAt: Date | null,
+  isPastDue: boolean,
+): boolean {
+  return status === SubmissionStatus.ACCEPTED && (isPastDue || registrationFlaggedAt != null);
 }
 
 export interface DecisionBoardSummary {
@@ -124,11 +139,22 @@ export async function getDecisionBoard(
     orgId,
     eventId,
     deletedAt: null,
-    status: { in: [...BOARD_STATUSES] },
+    // Board statuses, plus withdrawn abstracts whose author declined the slot
+    // so the admin can offer that slot to the waitlist (DEC-08).
+    OR: [
+      { status: { in: [...BOARD_STATUSES] } },
+      { status: SubmissionStatus.WITHDRAWN, slotResponse: "DECLINED" },
+    ],
   };
 
   if (allowedCategoryIds !== null) {
-    where.categoryId = { in: allowedCategoryIds };
+    // Track chairs only ever see their own categories, even when filtering.
+    where.categoryId =
+      query.categoryId && allowedCategoryIds.includes(query.categoryId)
+        ? query.categoryId
+        : query.categoryId
+          ? { in: [] }
+          : { in: allowedCategoryIds };
   } else if (query.categoryId) {
     where.categoryId = query.categoryId;
   }
@@ -137,15 +163,20 @@ export async function getDecisionBoard(
     where.submissionTypeId = query.submissionTypeId;
   }
 
-  if (query.status) {
+  if (query.status && (Object.values(SubmissionStatus) as string[]).includes(query.status)) {
+    delete where.OR;
     where.status = query.status as SubmissionStatus;
   }
 
   if (query.search) {
     const s = query.search.trim();
-    where.OR = [
-      { title: { contains: s, mode: "insensitive" } },
-      { refNo: { contains: s, mode: "insensitive" } },
+    where.AND = [
+      {
+        OR: [
+          { title: { contains: s, mode: "insensitive" } },
+          { refNo: { contains: s, mode: "insensitive" } },
+        ],
+      },
     ];
   }
 
@@ -175,6 +206,16 @@ export async function getDecisionBoard(
     },
     orderBy: [{ submittedAt: "desc" }, { createdAt: "desc" }],
   });
+
+  // Declined slots that have already been offered to a waitlisted abstract.
+  const filledSlots = new Set(
+    (
+      await prisma.submission.findMany({
+        where: { orgId, eventId, slotFilledById: { not: null } },
+        select: { slotFilledById: true },
+      })
+    ).map((r) => r.slotFilledById as string),
+  );
 
   let acceptedOral = 0;
   let acceptedPoster = 0;
@@ -285,9 +326,7 @@ export async function getDecisionBoard(
 
     // Unregistered check: accepted or confirmed, past registration deadline, and not yet confirmed
     const isPastReg = regDueDate ? now > regDueDate : false;
-    const isUnreg =
-      (s.status === SubmissionStatus.ACCEPTED || s.registrationFlaggedAt != null) &&
-      (isPastReg || s.registrationFlaggedAt != null);
+    const isUnreg = isUnregistered(s.status, s.registrationFlaggedAt, isPastReg);
 
     if (isUnreg) unregistered++;
 
@@ -341,6 +380,7 @@ export async function getDecisionBoard(
       slotResponse: s.slotResponse,
       slotRespondedAt: s.slotRespondedAt ? s.slotRespondedAt.toISOString() : null,
       isUnregistered: isUnreg,
+      slotFilled: filledSlots.has(s.id),
       registrationFlaggedAt: s.registrationFlaggedAt
         ? s.registrationFlaggedAt.toISOString()
         : null,

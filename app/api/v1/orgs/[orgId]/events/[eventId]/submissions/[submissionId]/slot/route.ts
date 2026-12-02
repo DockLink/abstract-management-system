@@ -1,10 +1,11 @@
 import { routeParams } from "@/lib/api/params";
 import { parseBody } from "@/lib/api/validate";
-import { badRequest, ok, serverError } from "@/lib/api/response";
+import { ok, serverError, unprocessable } from "@/lib/api/response";
 import { requireAuth } from "@/lib/auth/supabase";
 import { respondToSlot } from "@/lib/services/decisions/slots";
 import { slotResponseSchema } from "@/lib/validators/decisions";
 import { writeAuditLog } from "@/lib/services/events/audit";
+import { isDecisionRuleError } from "@/lib/services/decisions/errors";
 
 type Ctx = {
   params: Promise<{ orgId: string; eventId: string; submissionId: string }>;
@@ -24,12 +25,14 @@ export async function POST(request: Request, context: Ctx) {
     const { response, reason } = parsed.data;
 
     try {
-      const result = await respondToSlot(
+      const result = await respondToSlot({
+        orgId,
+        eventId,
         submissionId,
-        auth.ctx.user.id,
+        userId: auth.ctx.user.id,
         response,
         reason,
-      );
+      });
 
       await writeAuditLog({
         orgId,
@@ -43,8 +46,8 @@ export async function POST(request: Request, context: Ctx) {
 
       return ok(result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to respond to slot";
-      return badRequest(msg);
+      if (isDecisionRuleError(err)) return unprocessable(err.message);
+      throw err;
     }
   } catch (error) {
     console.error("POST /submissions/[submissionId]/slot error", error);

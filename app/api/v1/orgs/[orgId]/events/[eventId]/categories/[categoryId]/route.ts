@@ -1,37 +1,21 @@
 import { routeParams } from "@/lib/api/params";
 import { parseBody } from "@/lib/api/validate";
-import { badRequest, notFound, ok, serverError } from "@/lib/api/response";
+import { notFound, ok, serverError } from "@/lib/api/response";
 import { requireAuth } from "@/lib/auth/supabase";
 import { requireEventAdmin } from "@/lib/auth/rbac";
 import { prisma } from "@/lib/db/prisma";
 import { writeAuditLog } from "@/lib/services/events/audit";
+import {
+  categoryWithChairInclude,
+  ensureTrackChairRole,
+  resolveCategoryChairInput,
+  serializeCategory,
+} from "@/lib/services/events/categories";
 import { updateCategorySchema } from "@/lib/validators/events";
 
 type Ctx = {
   params: Promise<{ orgId: string; eventId: string; categoryId: string }>;
 };
-
-function serializeCategory(c: {
-  id: string;
-  orgId: string;
-  eventId: string;
-  name: string;
-  chairUserId: string | null;
-  sortOrder: number;
-  createdAt: Date;
-  updatedAt: Date;
-}) {
-  return {
-    id: c.id,
-    orgId: c.orgId,
-    eventId: c.eventId,
-    name: c.name,
-    chairUserId: c.chairUserId,
-    sortOrder: c.sortOrder,
-    createdAt: c.createdAt.toISOString(),
-    updatedAt: c.updatedAt.toISOString(),
-  };
-}
 
 export async function PATCH(request: Request, context: Ctx) {
   try {
@@ -44,6 +28,7 @@ export async function PATCH(request: Request, context: Ctx) {
 
     const existing = await prisma.category.findFirst({
       where: { id: categoryId, eventId, orgId },
+      include: categoryWithChairInclude,
     });
     if (!existing) return notFound("Category not found");
 
@@ -51,25 +36,33 @@ export async function PATCH(request: Request, context: Ctx) {
     const parsed = parseBody(updateCategorySchema, json);
     if (!parsed.success) return parsed.response;
 
-    if (parsed.data.chairUserId) {
-      const chair = await prisma.user.findUnique({
-        where: { id: parsed.data.chairUserId },
-      });
-      if (!chair) return badRequest("chairUserId does not match a known user");
-    }
+    const chairResult = await resolveCategoryChairInput(parsed.data);
+    if (!chairResult.ok) return chairResult.response;
 
     const category = await prisma.category.update({
       where: { id: categoryId },
       data: {
         ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
-        ...(parsed.data.chairUserId !== undefined
-          ? { chairUserId: parsed.data.chairUserId }
+        ...(chairResult.chairUserId !== undefined
+          ? { chairUserId: chairResult.chairUserId }
           : {}),
         ...(parsed.data.sortOrder !== undefined
           ? { sortOrder: parsed.data.sortOrder }
           : {}),
       },
+      include: categoryWithChairInclude,
     });
+
+    if (chairResult.chairUserId) {
+      await ensureTrackChairRole({
+        orgId,
+        eventId,
+        categoryId: category.id,
+        chairUserId: chairResult.chairUserId,
+        actorId: auth.ctx.user.id,
+        invited: chairResult.invited,
+      });
+    }
 
     await writeAuditLog({
       orgId,
@@ -82,10 +75,15 @@ export async function PATCH(request: Request, context: Ctx) {
       after: serializeCategory(category),
     });
 
-    return ok(serializeCategory(category));
+    return ok({
+      ...serializeCategory(category),
+      ...(chairResult.invited ? { chairInvited: true } : {}),
+    });
   } catch (error) {
     console.error("PATCH /categories/:id", error);
-    return serverError();
+    return serverError(
+      error instanceof Error ? error.message : "Internal server error",
+    );
   }
 }
 
@@ -100,6 +98,7 @@ export async function DELETE(request: Request, context: Ctx) {
 
     const existing = await prisma.category.findFirst({
       where: { id: categoryId, eventId, orgId },
+      include: categoryWithChairInclude,
     });
     if (!existing) return notFound("Category not found");
 

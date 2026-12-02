@@ -10,6 +10,7 @@ import { serializeSubmission } from "@/lib/services/submissions/serialize";
 import { snapshotSubmission } from "@/lib/services/submissions/snapshot";
 import { writeAuditLog } from "@/lib/services/events/audit";
 import { derivePortalState } from "@/lib/services/events/portal-state";
+import { canSubmitterEdit, editWindowClosedMessage } from "@/lib/services/submissions/edit-window";
 import { countAbstractBodyWords } from "@/lib/html";
 
 type Ctx = { params: Promise<{ orgId: string; eventId: string; submissionId: string }> };
@@ -73,25 +74,21 @@ export async function PATCH(request: Request, context: Ctx) {
       return unprocessable("Submission cannot be edited in its current status.");
     }
 
-    // If not admin, check the submission window is open or active personal extension / revision deadline
+    // Non-admins edit only inside the call window, the revision deadline (DEC-07)
+    // or a personal extension (EVT-10).
     if (!isAdmin) {
-      const isRevision = submission.status === "REVISIONS_REQUESTED";
-      const hasValidRevisionDeadline =
-        isRevision && (!submission.revisionDueAt || new Date() <= submission.revisionDueAt);
-
-      if (!hasValidRevisionDeadline) {
-        const event = await prisma.event.findFirst({ where: { id: eventId, orgId, deletedAt: null } });
-        if (event) {
-          const portal = derivePortalState(event);
-          // Check for personal deadline extension
-          const extension = await prisma.deadlineExtension.findFirst({
-            where: { eventId, submitterUserId: auth.ctx.user.id, extendsUntil: { gt: new Date() } },
-          });
-          if (!portal.canSubmit && !extension) {
-            return unprocessable("The submission deadline has passed.");
-          }
-        }
-      }
+      const event = await prisma.event.findFirst({ where: { id: eventId, orgId, deletedAt: null } });
+      if (!event) return notFound("Event not found");
+      const extension = await prisma.deadlineExtension.findFirst({
+        where: { eventId, submitterUserId: auth.ctx.user.id, extendsUntil: { gt: new Date() } },
+      });
+      const allowed = canSubmitterEdit({
+        status: submission.status,
+        revisionDueAt: submission.revisionDueAt,
+        callIsOpen: derivePortalState(event).canSubmit,
+        hasExtension: !!extension,
+      });
+      if (!allowed) return unprocessable(editWindowClosedMessage(submission.status));
     }
 
     const json = await request.json();

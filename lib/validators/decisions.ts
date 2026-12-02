@@ -95,8 +95,17 @@ export const confirmationsActionSchema = z.discriminatedUnion("action", [
   }),
   z.object({
     action: z.literal("offer_waitlist"),
-    declinedSubmissionId: z.string().min(1),
+    /** The waitlisted abstract to promote. Falls back to ?waitlistedId= for older clients. */
+    waitlistedSubmissionId: z.string().min(1).optional(),
+    /** The declined slot being filled; omit when a slot freed up another way. */
+    declinedSubmissionId: z.string().min(1).optional(),
+    /** Required when no declined slot is given; otherwise inherited from it. */
+    presentationType: z.enum(["ORAL", "POSTER"]).optional(),
     sendEmail: z.boolean().default(true),
+  }),
+  z.object({
+    /** DEC-09: flag accepted abstracts not registered by the due date (also run daily by pg_cron). */
+    action: z.literal("flag_unregistered"),
   }),
 ]);
 
@@ -112,7 +121,7 @@ export const upsertEmailTemplateSchema = z.object({
 });
 
 export const exportQuerySchema = z.object({
-  format: z.enum(["docx", "html"]).default("docx"),
+  format: z.enum(["docx", "pdf", "html"]).default("docx"),
 });
 
 export type SetDecisionsInput = z.infer<typeof setDecisionsSchema>;

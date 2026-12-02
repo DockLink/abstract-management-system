@@ -46,6 +46,8 @@ export const keyDatesSchema = z.object({
 export const categorySchema = z.object({
   name: z.string().min(1).max(200),
   chairUserId: z.string().min(1).optional().nullable(),
+  chairEmail: z.string().trim().email().optional().nullable(),
+  chairName: z.string().trim().min(1).max(200).optional().nullable(),
   sortOrder: z.number().int().optional(),
 });
 

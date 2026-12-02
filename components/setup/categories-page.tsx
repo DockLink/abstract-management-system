@@ -37,13 +37,20 @@ import { EventIcons } from "@/lib/events/icons";
 import type { CategoryDto, EventRoleDto } from "@/lib/types/api";
 
 const CHAIR_ROLES = new Set(["EVENT_ADMIN", "TRACK_CHAIR"]);
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function displayName(role: EventRoleDto): string {
-  return role.user.fullName?.trim() || role.user.email;
+type ChairUserSummary = {
+  id: string;
+  email: string;
+  fullName: string | null;
+};
+
+function userDisplayName(user: Pick<ChairUserSummary, "email" | "fullName">): string {
+  return user.fullName?.trim() || user.email;
 }
 
-function initials(role: EventRoleDto): string {
-  const name = displayName(role);
+function userInitials(user: Pick<ChairUserSummary, "email" | "fullName">): string {
+  const name = userDisplayName(user);
   const parts = name.split(/\s+/).filter(Boolean);
   if (parts.length >= 2) {
     return `${parts[0]![0] ?? ""}${parts[1]![0] ?? ""}`.toUpperCase();
@@ -67,13 +74,15 @@ export function CategoriesPage({
   const [sheetOpen, setSheetOpen] = useState(false);
   const [editing, setEditing] = useState<CategoryDto | null>(null);
   const [name, setName] = useState("");
-  const [chairUserId, setChairUserId] = useState<string>("none");
+  const [chairEmail, setChairEmail] = useState("");
+  const [chairName, setChairName] = useState("");
   const [saveLoading, setSaveLoading] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<CategoryDto | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const [reorderLoadingId, setReorderLoadingId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [nameError, setNameError] = useState<string | null>(null);
+  const [chairError, setChairError] = useState<string | null>(null);
 
   const chairRoles = useMemo(
     () => {
@@ -95,6 +104,16 @@ export function CategoriesPage({
     }
     return map;
   }, [chairRoles]);
+
+  const trimmedChairEmail = chairEmail.trim();
+  const normalizedChairEmail = trimmedChairEmail.toLowerCase();
+  const matchedChair = useMemo(
+    () =>
+      normalizedChairEmail
+        ? chairRoles.find((r) => r.user.email.toLowerCase() === normalizedChairEmail) ?? null
+        : null,
+    [chairRoles, normalizedChairEmail],
+  );
 
   const load = useCallback(async () => {
     const [catRes, rolesRes] = await Promise.all([
@@ -122,16 +141,24 @@ export function CategoriesPage({
   function openCreate() {
     setEditing(null);
     setName("");
-    setChairUserId("none");
+    setChairEmail("");
+    setChairName("");
     setNameError(null);
+    setChairError(null);
     setSheetOpen(true);
   }
 
   function openEdit(category: CategoryDto) {
+    const existingEmail =
+      category.chair?.email ??
+      (category.chairUserId ? chairByUserId.get(category.chairUserId)?.user.email : undefined) ??
+      "";
     setEditing(category);
     setName(category.name);
-    setChairUserId(category.chairUserId ?? "none");
+    setChairEmail(existingEmail);
+    setChairName("");
     setNameError(null);
+    setChairError(null);
     setSheetOpen(true);
   }
 
@@ -143,8 +170,20 @@ export function CategoriesPage({
     }
     setNameError(null);
 
-    const chair =
-      chairUserId === "none" ? null : chairUserId;
+    if (trimmedChairEmail && !EMAIL_PATTERN.test(trimmedChairEmail)) {
+      setChairError("Enter a valid email address, like name@hospital.lk, or leave this blank.");
+      return;
+    }
+    setChairError(null);
+
+    const chairBody = !trimmedChairEmail
+      ? { chairUserId: null }
+      : matchedChair
+        ? { chairUserId: matchedChair.userId }
+        : {
+            chairEmail: trimmedChairEmail,
+            ...(chairName.trim() ? { chairName: chairName.trim() } : {}),
+          };
 
     setSaveLoading(true);
     try {
@@ -153,14 +192,18 @@ export function CategoriesPage({
           `${base}/categories/${editing.id}`,
           {
             method: "PATCH",
-            body: { name: trimmed, chairUserId: chair },
+            body: { name: trimmed, ...chairBody },
           },
         );
         if (!result.ok) {
           toast.error("Couldn't save the track", { description: result.error.message });
           return;
         }
-        toast.success("Track saved");
+        if (result.data.chairInvited) {
+          toast.success("Track saved", `Invitation sent to ${trimmedChairEmail} to set a password.`);
+        } else {
+          toast.success("Track saved");
+        }
       } else {
         const maxOrder = categories.reduce(
           (max, c) => Math.max(max, c.sortOrder),
@@ -170,7 +213,7 @@ export function CategoriesPage({
           method: "POST",
           body: {
             name: trimmed,
-            chairUserId: chair,
+            ...chairBody,
             sortOrder: maxOrder + 1,
           },
         });
@@ -178,7 +221,11 @@ export function CategoriesPage({
           toast.error("Couldn't add the track", { description: result.error.message });
           return;
         }
-        toast.success("Track added");
+        if (result.data.chairInvited) {
+          toast.success("Track added", `Invitation sent to ${trimmedChairEmail} to set a password.`);
+        } else {
+          toast.success("Track added");
+        }
       }
       setSheetOpen(false);
       await load();
@@ -255,13 +302,14 @@ export function CategoriesPage({
       id: "chair",
       header: "Track chair",
       cell: (c) => {
-        const chair = c.chairUserId ? chairByUserId.get(c.chairUserId) : undefined;
+        const chair =
+          c.chair ?? (c.chairUserId ? chairByUserId.get(c.chairUserId)?.user : undefined);
         return chair ? (
           <span className="inline-flex items-center gap-2">
             <Avatar className="size-7">
-              <AvatarFallback className="bg-primary-tint text-xs text-brand-ink">{initials(chair)}</AvatarFallback>
+              <AvatarFallback className="bg-primary-tint text-xs text-brand-ink">{userInitials(chair)}</AvatarFallback>
             </Avatar>
-            <span>{displayName(chair)}</span>
+            <span>{userDisplayName(chair)}</span>
           </span>
         ) : (
           <span className="text-warning-foreground">No chair yet</span>
@@ -356,7 +404,7 @@ export function CategoriesPage({
         open={sheetOpen}
         onOpenChange={(o) => (saveLoading ? null : setSheetOpen(o))}
         title={editing ? "Edit track" : "Add track"}
-        description="Name the track and choose its chair. Chairs come from the event's admins and track chairs."
+        description="Name the track and optionally assign a chair by email. New chairs are invited automatically."
         footer={
           <>
             <Button variant="outline" disabled={saveLoading} onClick={() => setSheetOpen(false)}>
@@ -371,33 +419,89 @@ export function CategoriesPage({
       >
         <div className="grid gap-5">
           <FormField label="Track name" required error={nameError} help="e.g. Trauma & Emergency Orthopaedics">
-            <Input value={name} onChange={(e) => setName(e.target.value)} autoFocus />
+            <Input
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                if (nameError) setNameError(null);
+              }}
+              autoFocus
+            />
           </FormField>
           <FormField
             label="Track chair"
             optional
+            error={chairError}
             help={
-              chairRoles.length === 0
-                ? "No one can be chosen yet. Invite a track chair from Team first."
-                : "Chairs assign reviewers and recommend decisions for this track."
+              matchedChair
+                ? `${userDisplayName(matchedChair.user)} (${matchedChair.role === "EVENT_ADMIN" ? "Event admin" : "Track chair"}) will chair this track.`
+                : "Enter an email to assign or invite a track chair. Leave blank if not decided yet."
             }
           >
-            {(p) => (
-              <Select value={chairUserId} onValueChange={setChairUserId}>
-                <SelectTrigger {...p} className="w-full">
-                  <SelectValue placeholder="Choose a chair" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">No chair yet</SelectItem>
-                  {chairRoles.map((role) => (
-                    <SelectItem key={role.userId} value={role.userId}>
-                      {displayName(role)} · {role.role === "EVENT_ADMIN" ? "Event admin" : "Track chair"}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
+            <Input
+              type="email"
+              inputMode="email"
+              autoComplete="off"
+              placeholder="name@hospital.lk"
+              value={chairEmail}
+              onChange={(e) => {
+                setChairEmail(e.target.value);
+                if (chairError) setChairError(null);
+              }}
+            />
           </FormField>
+          {trimmedChairEmail &&
+          !matchedChair &&
+          editing?.chair?.email.toLowerCase() !== normalizedChairEmail ? (
+            <FormField
+              label="Chair's full name"
+              optional
+              help="Used if this person needs a new invitation email."
+            >
+              <Input
+                placeholder="e.g. Dr. Sunil Perera"
+                value={chairName}
+                onChange={(e) => setChairName(e.target.value)}
+              />
+            </FormField>
+          ) : null}
+          {chairRoles.length > 0 ? (
+            <FormField label="Or choose from existing team" optional>
+              {(p) => (
+                <Select
+                  value={matchedChair ? matchedChair.userId : trimmedChairEmail ? "custom" : "none"}
+                  onValueChange={(val) => {
+                    setChairError(null);
+                    if (val === "none") {
+                      setChairEmail("");
+                      setChairName("");
+                    } else if (val !== "custom") {
+                      const chosen = chairByUserId.get(val);
+                      if (chosen) {
+                        setChairEmail(chosen.user.email);
+                        setChairName("");
+                      }
+                    }
+                  }}
+                >
+                  <SelectTrigger {...p} className="w-full">
+                    <SelectValue placeholder="Choose a chair" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="none">No chair yet</SelectItem>
+                    {trimmedChairEmail && !matchedChair ? (
+                      <SelectItem value="custom">Use email above ({trimmedChairEmail})</SelectItem>
+                    ) : null}
+                    {chairRoles.map((role) => (
+                      <SelectItem key={role.userId} value={role.userId}>
+                        {userDisplayName(role.user)} · {role.role === "EVENT_ADMIN" ? "Event admin" : "Track chair"}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
+            </FormField>
+          ) : null}
         </div>
       </SidePanel>
 

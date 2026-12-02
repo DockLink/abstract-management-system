@@ -40,7 +40,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { apiFetch } from "@/lib/api/client";
+import { apiDownload, apiFetch } from "@/lib/api/client";
 import { cn } from "@/lib/utils";
 import type { DecisionBoardRow, DecisionBoardSummary } from "@/lib/services/decisions/board";
 import type { CutoffsResult } from "@/lib/services/decisions/cutoffs";
@@ -75,10 +75,41 @@ interface Props {
 interface EmailTemplateItem {
   key: string;
   label: string;
+  audience: "author" | "reviewer";
+  mergeFields: Array<{ key: string; description: string }>;
   subject: string;
   body: string;
   isCustomized: boolean;
   updatedAt: string | null;
+}
+
+interface EmailStatus {
+  queued: number;
+  sent: number;
+  failed: number;
+  notConfigured: number;
+  configured: boolean;
+  lastFailure: { toEmail: string; error: string | null; at: string } | null;
+}
+
+interface DeliveryReport {
+  attempted: number;
+  sent: number;
+  failed: number;
+  notConfigured: number;
+}
+
+/** Text for a toast after emails were sent. */
+function deliveryMessage(d: DeliveryReport | null | undefined): string {
+  if (!d || d.attempted === 0) return "";
+  if (d.notConfigured > 0) return ` — email sending is not configured, ${d.notConfigured} emails held in the log`;
+  if (d.failed > 0) return ` — ${d.sent} emails sent, ${d.failed} failed (retry from the Release tab)`;
+  return ` — ${d.sent} emails sent`;
+}
+
+/** A date input (YYYY-MM-DD) as the end of that day in Asia/Colombo. */
+function endOfColomboDay(date: string): string {
+  return new Date(`${date}T23:59:59+05:30`).toISOString();
 }
 
 const OUTCOME_LABEL: Record<string, string> = {
@@ -89,7 +120,7 @@ const OUTCOME_LABEL: Record<string, string> = {
   WAITLIST: "Waitlist",
 };
 
-export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props) {
+export function AdminDecisionsPage({ orgId, eventId }: Props) {
   const [activeTab, setActiveTab] = useState<"board" | "cutoffs" | "release" | "templates" | "exports">("board");
 
   // Data states
@@ -97,7 +128,6 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
   const [error, setError] = useState<string | null>(null);
   const [rows, setRows] = useState<DecisionBoardRow[]>([]);
   const [summary, setSummary] = useState<DecisionBoardSummary | null>(null);
-  const [settings, setSettings] = useState<DecisionSettings | null>(null);
   const [canDecide, setCanDecide] = useState(true);
   const [isAdmin, setIsAdmin] = useState(true);
   const [categories, setCategories] = useState<Array<{ id: string; name: string }>>([]);
@@ -124,7 +154,6 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
   const [savingBulk, setSavingBulk] = useState(false);
 
   // Cut-offs tab states
-  const [cutoffsMode, setCutoffsMode] = useState<"preview" | "apply">("preview");
   const [cutoffCategory, setCutoffCategory] = useState("all");
   const [cutoffResult, setCutoffResult] = useState<CutoffsResult | null>(null);
   const [evaluatingCutoffs, setEvaluatingCutoffs] = useState(false);
@@ -163,6 +192,27 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
   // Abstract Book export options
   const [includeAcceptedInBook, setIncludeAcceptedInBook] = useState(false);
 
+  // DEC-01 extra filters
+  const [typeFilter, setTypeFilter] = useState("all");
+  const [minScoreFilter, setMinScoreFilter] = useState("");
+  const [maxScoreFilter, setMaxScoreFilter] = useState("");
+  const [submissionTypes, setSubmissionTypes] = useState<Array<{ id: string; name: string }>>([]);
+
+  // DEC-09: manual confirmation and unregistered flagging
+  const [confirmTarget, setConfirmTarget] = useState<DecisionBoardRow | null>(null);
+  const [confirmingPaid, setConfirmingPaid] = useState(false);
+  const [flagging, setFlagging] = useState(false);
+
+  // DEC-04: decisions waiting for release, independent of the board filters
+  const [releaseRows, setReleaseRows] = useState<DecisionBoardRow[]>([]);
+
+  // DEC-10 / DEC-11 downloads (authenticated fetch, not plain links)
+  const [downloading, setDownloading] = useState<"docx" | "pdf" | "html" | "excel" | null>(null);
+
+  // GEN-03: decision email delivery
+  const [emailStatus, setEmailStatus] = useState<EmailStatus | null>(null);
+  const [retryingEmails, setRetryingEmails] = useState(false);
+
   // ─── Fetch Categories ───
   const loadCategories = useCallback(async () => {
     try {
@@ -170,6 +220,10 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
         `/api/v1/orgs/${orgId}/events/${eventId}/categories`,
       );
       if (res.ok) setCategories(res.data);
+      const types = await apiFetch<Array<{ id: string; name: string }>>(
+        `/api/v1/orgs/${orgId}/events/${eventId}/submission-types`,
+      );
+      if (types.ok) setSubmissionTypes(types.data.map((t) => ({ id: t.id, name: t.name })));
     } catch (e) {
       console.error("Failed to load categories", e);
     }
@@ -183,6 +237,9 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
 
       const params = new URLSearchParams();
       if (categoryFilter !== "all") params.set("categoryId", categoryFilter);
+      if (typeFilter !== "all") params.set("submissionTypeId", typeFilter);
+      if (minScoreFilter.trim() && Number.isFinite(Number(minScoreFilter))) params.set("minScore", minScoreFilter.trim());
+      if (maxScoreFilter.trim() && Number.isFinite(Number(maxScoreFilter))) params.set("maxScore", maxScoreFilter.trim());
       if (decisionFilter !== "all") params.set("decision", decisionFilter);
       if (search.trim()) params.set("search", search.trim());
       if (viewFilter === "disputed") {
@@ -203,7 +260,6 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
       if (res.ok) {
         setRows(res.data.rows);
         setSummary(res.data.summary);
-        setSettings(res.data.settings);
         setCanDecide(res.data.canDecide);
         setIsAdmin(res.data.isAdmin);
 
@@ -225,7 +281,19 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
     } finally {
       setLoading(false);
     }
-  }, [orgId, eventId, categoryFilter, decisionFilter, viewFilter, search]);
+  }, [orgId, eventId, categoryFilter, typeFilter, minScoreFilter, maxScoreFilter, decisionFilter, viewFilter, search]);
+
+  // ─── Release tab data: every pending decision, ignoring board filters ───
+  const loadReleaseData = useCallback(async () => {
+    const [board, emails] = await Promise.all([
+      apiFetch<{ rows: DecisionBoardRow[] }>(
+        `/api/v1/orgs/${orgId}/events/${eventId}/decisions/board?view=pending_release`,
+      ),
+      apiFetch<EmailStatus>(`/api/v1/orgs/${orgId}/events/${eventId}/decisions/emails`),
+    ]);
+    if (board.ok) setReleaseRows(board.data.rows);
+    if (emails.ok) setEmailStatus(emails.data);
+  }, [orgId, eventId]);
 
   // ─── Fetch Templates ───
   const loadTemplates = useCallback(async () => {
@@ -269,6 +337,17 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
       active = false;
     };
   }, [activeTab, loadTemplates]);
+
+  useEffect(() => {
+    if (activeTab !== "release" || !isAdmin) return;
+    let active = true;
+    void (async () => {
+      if (active) await loadReleaseData();
+    })();
+    return () => {
+      active = false;
+    };
+  }, [activeTab, isAdmin, loadReleaseData]);
 
   // ─── Handle Selection ───
   const toggleSelectAll = () => {
@@ -345,7 +424,7 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
   };
 
   // ─── Save Cut-off Settings ───
-  const handleSaveSettings = async () => {
+  const handleSaveSettings = async (silent = false): Promise<boolean> => {
     try {
       setSavingSettings(true);
       const res = await apiFetch(`/api/v1/orgs/${orgId}/events/${eventId}/decisions/settings`, {
@@ -360,10 +439,14 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
         },
       });
       if (!res.ok) throw new Error(res.error.message);
-      toast.success("Cut-off settings saved");
-      void loadBoard();
+      if (!silent) {
+        toast.success("Cut-off settings saved");
+        void loadBoard();
+      }
+      return true;
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Failed to save settings");
+      return false;
     } finally {
       setSavingSettings(false);
     }
@@ -371,6 +454,8 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
 
   // ─── Evaluate Cut-offs (Preview / Apply) ───
   const handleEvaluateCutoffs = async (mode: "preview" | "apply") => {
+    // Evaluate exactly the cut-offs on screen: save them first.
+    if (!(await handleSaveSettings(true))) return;
     try {
       setEvaluatingCutoffs(true);
       const res = await apiFetch<CutoffsResult>(
@@ -402,26 +487,42 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
 
   // ─── Release Decisions ───
   const handleRelease = async () => {
+    if (releaseNeedsDeadline && !revisionDue) {
+      toast.error("Set a revision deadline first", {
+        description: "Some decisions in this release ask authors for revisions.",
+      });
+      setReleaseConfirmOpen(false);
+      return;
+    }
     try {
       setReleasing(true);
-      const res = await apiFetch<{ releasedCount: number; emailsQueued: number }>(
+      const res = await apiFetch<{
+        releasedCount: number;
+        emailsQueued: number;
+        delivery: DeliveryReport;
+        skipped: Array<{ refNo: string | null; reason: string }>;
+      }>(
         `/api/v1/orgs/${orgId}/events/${eventId}/decisions/release`,
         {
           method: "POST",
           body: {
             categoryId: releaseCategory !== "all" ? releaseCategory : undefined,
             includeReviewerComments: includeComments,
-            revisionDueAt: revisionDue ? new Date(revisionDue).toISOString() : undefined,
+            revisionDueAt: releaseNeedsDeadline && revisionDue ? endOfColomboDay(revisionDue) : undefined,
             sendEmails,
           },
         },
       );
       if (res.ok) {
         toast.success(
-          `Released ${res.data.releasedCount} decisions${sendEmails ? ` (${res.data.emailsQueued} emails queued)` : ""}`,
+          `Released ${res.data.releasedCount} decisions${sendEmails ? deliveryMessage(res.data.delivery) : ""}`,
+          res.data.skipped.length > 0
+            ? `${res.data.skipped.length} not released: ${res.data.skipped.map((s) => s.refNo ?? "—").join(", ")}`
+            : undefined,
         );
         setReleaseConfirmOpen(false);
         void loadBoard();
+        void loadReleaseData();
       } else {
         toast.error(res.error.message);
       }
@@ -464,18 +565,19 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
     try {
       setSubmittingOffer(true);
       const res = await apiFetch(
-        `/api/v1/orgs/${orgId}/events/${eventId}/decisions/confirmations?waitlistedId=${encodeURIComponent(selectedWaitlistedId)}`,
+        `/api/v1/orgs/${orgId}/events/${eventId}/decisions/confirmations`,
         {
           method: "POST",
           body: {
             action: "offer_waitlist",
+            waitlistedSubmissionId: selectedWaitlistedId,
             declinedSubmissionId: declinedRow.id,
             sendEmail: true,
           },
         },
       );
       if (!res.ok) throw new Error(res.error.message);
-      toast.success("Slot offered to waitlisted author");
+      toast.success(`Slot offered to waitlisted author${deliveryMessage((res.data as { delivery?: DeliveryReport }).delivery)}`);
       setOfferModalOpen(false);
       setDeclinedRow(null);
       void loadBoard();
@@ -486,14 +588,134 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
     }
   };
 
-  const waitlistedRows = rows.filter((r) => r.status === "WAITLISTED");
+  // ─── Reset Email Template to default ───
+  const handleResetTemplate = async () => {
+    if (!selectedTemplateKey) return;
+    try {
+      setSavingTemplate(true);
+      const res = await apiFetch(
+        `/api/v1/orgs/${orgId}/events/${eventId}/decisions/email-templates/${encodeURIComponent(selectedTemplateKey)}`,
+        { method: "DELETE" },
+      );
+      if (!res.ok) throw new Error(res.error.message);
+      toast.success("Template reset to the default");
+      void loadTemplates();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Failed to reset template");
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
 
-  // Count pending release within releaseCategory
-  const pendingInReleaseCategory = rows.filter((r) => {
+  // ─── DEC-09: flag accepted abstracts not registered by the due date ───
+  const handleFlagUnregistered = async () => {
+    try {
+      setFlagging(true);
+      const res = await apiFetch<{ flaggedCount: number; dueAt: string | null }>(
+        `/api/v1/orgs/${orgId}/events/${eventId}/decisions/confirmations`,
+        { method: "POST", body: { action: "flag_unregistered" } },
+      );
+      if (!res.ok) throw new Error(res.error.message);
+      if (!res.data.dueAt) {
+        toast.error("No registration due date is set", {
+          description: "Set the registration close date in key dates first.",
+        });
+      } else {
+        toast.success(
+          res.data.flaggedCount > 0
+            ? `Flagged ${res.data.flaggedCount} unregistered abstracts`
+            : "No new unregistered abstracts to flag",
+        );
+      }
+      void loadBoard();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Failed to flag unregistered abstracts");
+    } finally {
+      setFlagging(false);
+    }
+  };
+
+  // ─── DEC-09: manually confirm (registration paid outside the system) ───
+  const handleConfirmPaid = async () => {
+    if (!confirmTarget) return;
+    try {
+      setConfirmingPaid(true);
+      const res = await apiFetch<{ confirmedCount: number }>(
+        `/api/v1/orgs/${orgId}/events/${eventId}/decisions/confirmations`,
+        { method: "POST", body: { action: "confirm", submissionIds: [confirmTarget.id] } },
+      );
+      if (!res.ok) throw new Error(res.error.message);
+      toast.success(
+        res.data.confirmedCount > 0 ? `${confirmTarget.refNo ?? "Abstract"} marked Confirmed` : "Nothing changed",
+      );
+      setConfirmTarget(null);
+      void loadBoard();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Failed to confirm");
+    } finally {
+      setConfirmingPaid(false);
+    }
+  };
+
+  // ─── DEC-10 / DEC-11: exports ───
+  const handleDownload = async (kind: "docx" | "pdf" | "html" | "excel") => {
+    const base = `/api/v1/orgs/${orgId}/events/${eventId}/decisions/export`;
+    const path =
+      kind === "excel"
+        ? `${base}/excel`
+        : `${base}/abstract-book?format=${kind}&includeAccepted=${includeAcceptedInBook}`;
+    setDownloading(kind);
+    try {
+      const res = await apiDownload(path, { openInNewTab: kind === "html" });
+      if (!res.ok) toast.error("Export failed", { description: res.message });
+    } catch (e) {
+      toast.error("Export failed", { description: e instanceof Error ? e.message : undefined });
+    } finally {
+      setDownloading(null);
+    }
+  };
+
+  // ─── GEN-03: retry failed / unsent decision emails ───
+  const handleRetryEmails = async () => {
+    try {
+      setRetryingEmails(true);
+      const res = await apiFetch<DeliveryReport>(
+        `/api/v1/orgs/${orgId}/events/${eventId}/decisions/emails`,
+        { method: "POST" },
+      );
+      if (!res.ok) throw new Error(res.error.message);
+      toast.success(
+        res.data.attempted === 0 ? "No emails waiting to be retried" : `Retried ${res.data.attempted} emails${deliveryMessage(res.data)}`,
+      );
+      void loadReleaseData();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Failed to retry emails");
+    } finally {
+      setRetryingEmails(false);
+    }
+  };
+
+  const [waitlistedRows, setWaitlistedRows] = useState<DecisionBoardRow[]>([]);
+  const openOfferModal = async (row: DecisionBoardRow) => {
+    setDeclinedRow(row);
+    setSelectedWaitlistedId("");
+    setWaitlistedRows([]);
+    setOfferModalOpen(true);
+    // All released waitlisted abstracts, ranked by score, regardless of board filters.
+    const res = await apiFetch<{ rows: DecisionBoardRow[] }>(
+      `/api/v1/orgs/${orgId}/events/${eventId}/decisions/board?status=WAITLISTED`,
+    );
+    if (res.ok) setWaitlistedRows(res.data.rows.filter((r) => r.decisionReleasedAt));
+  };
+
+  // Count pending release within releaseCategory (all pending decisions, not the filtered board)
+  const pendingInReleaseCategory = releaseRows.filter((r) => {
     if (!r.isPendingRelease) return false;
     if (releaseCategory !== "all" && r.categoryId !== releaseCategory) return false;
     return true;
   });
+  const releaseNeedsDeadline = pendingInReleaseCategory.some((r) => r.decision === "REVISIONS_REQUESTED");
+  const selectedTemplate = templates.find((t) => t.key === selectedTemplateKey);
 
   return (
     <div className="space-y-6 pb-12">
@@ -575,21 +797,26 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
             <span className="hidden sm:inline">Decision Board</span>
             <span className="sm:hidden">Board</span>
           </TabsTrigger>
-          <TabsTrigger value="cutoffs" className="gap-2">
-            <Sliders className="h-4 w-4" />
-            <span className="hidden sm:inline">Cut-offs</span>
-            <span className="sm:hidden">Cutoffs</span>
-          </TabsTrigger>
-          <TabsTrigger value="release" className="gap-2">
-            <Send className="h-4 w-4" />
-            <span className="hidden sm:inline">Release</span>
-            <span className="sm:hidden">Release</span>
-          </TabsTrigger>
-          <TabsTrigger value="templates" className="gap-2">
-            <Mail className="h-4 w-4" />
-            <span className="hidden sm:inline">Email Templates</span>
-            <span className="sm:hidden">Emails</span>
-          </TabsTrigger>
+          {/* Cut-offs, release and templates are event-admin actions (track chairs get 403). */}
+          {isAdmin && (
+            <>
+              <TabsTrigger value="cutoffs" className="gap-2">
+                <Sliders className="h-4 w-4" />
+                <span className="hidden sm:inline">Cut-offs</span>
+                <span className="sm:hidden">Cutoffs</span>
+              </TabsTrigger>
+              <TabsTrigger value="release" className="gap-2">
+                <Send className="h-4 w-4" />
+                <span className="hidden sm:inline">Release</span>
+                <span className="sm:hidden">Release</span>
+              </TabsTrigger>
+              <TabsTrigger value="templates" className="gap-2">
+                <Mail className="h-4 w-4" />
+                <span className="hidden sm:inline">Email Templates</span>
+                <span className="sm:hidden">Emails</span>
+              </TabsTrigger>
+            </>
+          )}
           <TabsTrigger value="exports" className="gap-2">
             <Download className="h-4 w-4" />
             <span className="hidden sm:inline">Exports & Books</span>
@@ -715,6 +942,65 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
                   </Select>
                 </div>
               </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <Label htmlFor="typeFilter" className="sr-only">Submission type</Label>
+                  <Select value={typeFilter} onValueChange={setTypeFilter}>
+                    <SelectTrigger id="typeFilter" className="h-9">
+                      <SelectValue placeholder="All Types" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="all">All Submission Types</SelectItem>
+                      {submissionTypes.map((t) => (
+                        <SelectItem key={t.id} value={t.id}>
+                          {t.name}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex items-center gap-2 sm:col-span-2">
+                  <Label htmlFor="minScore" className="text-sm text-muted-foreground whitespace-nowrap">
+                    Score
+                  </Label>
+                  <Input
+                    id="minScore"
+                    type="number"
+                    inputMode="decimal"
+                    step="0.1"
+                    placeholder="Min"
+                    aria-label="Minimum average score"
+                    value={minScoreFilter}
+                    onChange={(e) => setMinScoreFilter(e.target.value)}
+                    className="h-9"
+                  />
+                  <span className="text-muted-foreground">–</span>
+                  <Input
+                    id="maxScore"
+                    type="number"
+                    inputMode="decimal"
+                    step="0.1"
+                    placeholder="Max"
+                    aria-label="Maximum average score"
+                    value={maxScoreFilter}
+                    onChange={(e) => setMaxScoreFilter(e.target.value)}
+                    className="h-9"
+                  />
+                </div>
+              </div>
+
+              {viewFilter === "unregistered" && isAdmin && (
+                <div className="flex flex-col gap-2 rounded-md border bg-muted/40 p-3 text-sm sm:flex-row sm:items-center sm:justify-between">
+                  <p className="text-muted-foreground">
+                    Accepted abstracts whose presenting author has not registered by the registration due date. Flagging runs automatically every night; you can also run it now.
+                  </p>
+                  <Button size="sm" variant="outline" disabled={flagging} onClick={() => void handleFlagUnregistered()}>
+                    {flagging ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : null}
+                    Flag now
+                  </Button>
+                </div>
+              )}
             </CardContent>
           </Card>
 
@@ -856,22 +1142,36 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
                             <StatusBadge status={row.status} />
                             {row.slotResponse === "DECLINED" && (
                               <div className="text-[10px] text-red-600 dark:text-red-400 font-semibold mt-0.5">
-                                Slot Declined
+                                {row.slotFilled ? "Slot declined · re-offered" : "Slot Declined"}
+                              </div>
+                            )}
+                            {row.slotResponse === "CONFIRMED" && row.status === "ACCEPTED" && (
+                              <div className="text-[10px] text-muted-foreground mt-0.5">Slot confirmed</div>
+                            )}
+                            {row.isUnregistered && (
+                              <div className="text-[10px] text-warning-foreground font-semibold mt-0.5">
+                                Not registered
                               </div>
                             )}
                           </td>
                           <td className="p-3 text-right">
                             <div className="flex items-center justify-end gap-1">
-                              {row.slotResponse === "DECLINED" && isAdmin && (
+                              {row.status === "ACCEPTED" && isAdmin && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-8 px-2 text-xs"
+                                  onClick={() => setConfirmTarget(row)}
+                                >
+                                  Mark confirmed
+                                </Button>
+                              )}
+                              {row.slotResponse === "DECLINED" && !row.slotFilled && isAdmin && (
                                 <Button
                                   variant="outline"
                                   size="sm"
                                   className="h-8 px-2 text-xs text-indigo-600"
-                                  onClick={() => {
-                                    setDeclinedRow(row);
-                                    setSelectedWaitlistedId("");
-                                    setOfferModalOpen(true);
-                                  }}
+                                  onClick={() => void openOfferModal(row)}
                                 >
                                   Offer Slot
                                 </Button>
@@ -1003,7 +1303,7 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
               <CardFooter className="flex justify-end border-t pt-4">
                 <Button
                   size="sm"
-                  onClick={handleSaveSettings}
+                  onClick={() => void handleSaveSettings()}
                   disabled={savingSettings}
                 >
                   {savingSettings ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : null}
@@ -1218,15 +1518,21 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
                 </p>
 
                 <div className="space-y-2 pt-2">
-                  <Label htmlFor="revisionDue">Revision Deadline (for Revisions Requested) (DEC-07)</Label>
+                  <Label htmlFor="revisionDue">
+                    Revision deadline{releaseNeedsDeadline ? " (required)" : ""}
+                  </Label>
                   <Input
                     id="revisionDue"
                     type="date"
                     value={revisionDue}
+                    min={new Date().toISOString().slice(0, 10)}
                     onChange={(e) => setRevisionDue(e.target.value)}
+                    aria-invalid={releaseNeedsDeadline && !revisionDue}
                   />
                   <p className="text-xs text-muted-foreground">
-                    Authors asked to revise will have until this date to update their submission.
+                    {releaseNeedsDeadline
+                      ? `${pendingInReleaseCategory.filter((r) => r.decision === "REVISIONS_REQUESTED").length} authors are asked to revise. They can edit until 11:59 pm (Sri Lanka time) on this date; the revised abstract goes back to the same reviewers.`
+                      : "Only used when releasing 'Revisions requested' decisions."}
                   </p>
                 </div>
 
@@ -1237,15 +1543,50 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
                     onCheckedChange={(c) => setSendEmails(!!c)}
                   />
                   <Label htmlFor="sendEmails" className="text-sm font-medium cursor-pointer">
-                    Queue and send decision emails to presenting authors immediately (DEC-05)
+                    Email the decision to the presenting author and submitter now
                   </Label>
                 </div>
               </div>
+
+              {emailStatus && (
+                <div className="space-y-2 border-t pt-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-semibold">Decision email delivery</div>
+                    {emailStatus.failed + emailStatus.notConfigured + emailStatus.queued > 0 && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={retryingEmails || !emailStatus.configured}
+                        onClick={() => void handleRetryEmails()}
+                      >
+                        {retryingEmails ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : <RefreshCw className="h-4 w-4 mr-1.5" />}
+                        Retry unsent
+                      </Button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-xs">
+                    <Badge variant="outline">{emailStatus.sent} sent</Badge>
+                    {emailStatus.failed > 0 && <Badge variant="destructive">{emailStatus.failed} failed</Badge>}
+                    {emailStatus.notConfigured > 0 && <Badge variant="outline">{emailStatus.notConfigured} not sent (email not configured)</Badge>}
+                    {emailStatus.queued > 0 && <Badge variant="outline">{emailStatus.queued} queued</Badge>}
+                  </div>
+                  {!emailStatus.configured && (
+                    <p className="text-xs text-muted-foreground">
+                      Email sending isn&apos;t set up on the server (RESEND_API_KEY and EMAIL_FROM_ADDRESS). Emails are kept in the log and can be retried once it is.
+                    </p>
+                  )}
+                  {emailStatus.lastFailure && (
+                    <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+                      Last problem: {emailStatus.lastFailure.toEmail} — {emailStatus.lastFailure.error ?? "unknown error"}
+                    </p>
+                  )}
+                </div>
+              )}
             </CardContent>
             <CardFooter className="flex justify-end border-t pt-4">
               <Button
                 className="bg-indigo-600 hover:bg-indigo-700 text-white gap-1.5"
-                disabled={pendingInReleaseCategory.length === 0}
+                disabled={pendingInReleaseCategory.length === 0 || (releaseNeedsDeadline && !revisionDue)}
                 onClick={() => setReleaseConfirmOpen(true)}
               >
                 <Send className="h-4 w-4" />
@@ -1297,18 +1638,37 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
 
             <Card className="md:col-span-2">
               <CardHeader>
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <CardTitle className="text-base">
-                    Edit: {templates.find((t) => t.key === selectedTemplateKey)?.label}
+                    Edit: {selectedTemplate?.label}
                   </CardTitle>
-                  <Button size="sm" onClick={handleSaveTemplate} disabled={savingTemplate}>
-                    {savingTemplate ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : null}
-                    Save Template
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    {selectedTemplate?.isCustomized && (
+                      <Button size="sm" variant="outline" onClick={() => void handleResetTemplate()} disabled={savingTemplate}>
+                        Reset to default
+                      </Button>
+                    )}
+                    <Button size="sm" onClick={handleSaveTemplate} disabled={savingTemplate}>
+                      {savingTemplate ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : null}
+                      Save Template
+                    </Button>
+                  </div>
                 </div>
                 <CardDescription>
-                  Merge variables: {"{author_name}"}, {"{abstract_title}"}, {"{ref_no}"}, {"{presentation_type}"}, {"{event_name}"}, {"{registration_url}"}, {"{deadline}"}, {"{reviewer_comments}"}
+                  {selectedTemplate?.audience === "reviewer"
+                    ? "Sent to reviewers when a revised abstract comes back. No author details are included."
+                    : "Sent to the presenting author and the submitter when decisions are released."}
                 </CardDescription>
+                {selectedTemplate && selectedTemplate.mergeFields.length > 0 && (
+                  <dl className="mt-2 grid grid-cols-1 gap-x-4 gap-y-1 text-xs sm:grid-cols-2">
+                    {selectedTemplate.mergeFields.map((f) => (
+                      <div key={f.key} className="flex gap-2">
+                        <dt className="font-mono text-foreground">{`{${f.key}}`}</dt>
+                        <dd className="text-muted-foreground">{f.description}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
               </CardHeader>
               <CardContent className="space-y-4">
                 <div className="space-y-2">
@@ -1337,7 +1697,8 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
         {/* ────────────────── TAB 5: EXPORTS & ABSTRACT BOOK ────────────────── */}
         <TabsContent value="exports" className="space-y-6">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-            {/* Abstract Book Card (DEC-10) */}
+            {/* Abstract Book Card (DEC-10) — event admins only: it spans every category */}
+            {isAdmin && (
             <Card>
               <CardHeader>
                 <CardTitle className="text-base flex items-center gap-2">
@@ -1360,34 +1721,39 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
                   </Label>
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  Standard college policy only prints confirmed abstracts whose presenting authors have completed registration.
+                  The book contains only Confirmed abstracts (presenting author registered and paid). Including accepted abstracts produces a proof marked DRAFT on every page.
                 </p>
               </CardContent>
               <CardFooter className="flex flex-wrap gap-2 border-t pt-4">
                 <Button
-                  asChild
                   className="bg-teal-700 hover:bg-teal-800 text-white gap-1.5"
+                  disabled={downloading !== null}
+                  onClick={() => void handleDownload("docx")}
                 >
-                  <a
-                    href={`/api/v1/orgs/${orgId}/events/${eventId}/decisions/export/abstract-book?format=docx&includeAccepted=${includeAcceptedInBook}`}
-                    download
-                  >
-                    <Download className="h-4 w-4" />
-                    Download Word (.docx)
-                  </a>
+                  {downloading === "docx" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                  Download Word (.docx)
                 </Button>
-                <Button asChild variant="outline" className="gap-1.5">
-                  <a
-                    href={`/api/v1/orgs/${orgId}/events/${eventId}/decisions/export/abstract-book?format=html&includeAccepted=${includeAcceptedInBook}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <Printer className="h-4 w-4" />
-                    Print / Save as PDF
-                  </a>
+                <Button
+                  variant="outline"
+                  className="gap-1.5"
+                  disabled={downloading !== null}
+                  onClick={() => void handleDownload("pdf")}
+                >
+                  {downloading === "pdf" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                  Download PDF
+                </Button>
+                <Button
+                  variant="ghost"
+                  className="gap-1.5"
+                  disabled={downloading !== null}
+                  onClick={() => void handleDownload("html")}
+                >
+                  {downloading === "html" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Printer className="h-4 w-4" />}
+                  Preview in browser
                 </Button>
               </CardFooter>
             </Card>
+            )}
 
             {/* Excel Spreadsheet Card (DEC-11) */}
             <Card>
@@ -1407,16 +1773,12 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
               </CardContent>
               <CardFooter className="border-t pt-4">
                 <Button
-                  asChild
                   className="bg-emerald-700 hover:bg-emerald-800 text-white gap-1.5"
+                  disabled={downloading !== null}
+                  onClick={() => void handleDownload("excel")}
                 >
-                  <a
-                    href={`/api/v1/orgs/${orgId}/events/${eventId}/decisions/export/excel`}
-                    download
-                  >
-                    <Download className="h-4 w-4" />
-                    Download Excel (.xlsx)
-                  </a>
+                  {downloading === "excel" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
+                  Download Excel (.xlsx)
                 </Button>
               </CardFooter>
             </Card>
@@ -1606,13 +1968,25 @@ export function AdminDecisionsPage({ orgId, eventId, orgSlug, eventSlug }: Props
         onConfirm={() => handleEvaluateCutoffs("apply")}
       />
 
+      {/* ─── MANUAL CONFIRMATION DIALOG (DEC-09) ─── */}
+      <ConfirmDialog
+        open={!!confirmTarget}
+        onOpenChange={(open) => !open && setConfirmTarget(null)}
+        title="Mark this abstract as Confirmed?"
+        description={`Use this when the presenting author of ${confirmTarget?.refNo ?? "this abstract"} has registered and paid outside the system. Confirmed abstracts go into the abstract book. Online payments will confirm abstracts automatically once ticketing is live.`}
+        confirmLabel="Mark confirmed"
+        loading={confirmingPaid}
+        onConfirm={handleConfirmPaid}
+      />
+
       {/* ─── RELEASE CONFIRM DIALOG ─── */}
       <ConfirmDialog
         open={releaseConfirmOpen}
         onOpenChange={setReleaseConfirmOpen}
         title="Release Decisions to Authors?"
-        description={`Are you sure you want to release ${pendingInReleaseCategory.length} decisions? Once released, decisions become visible to authors in their portal${sendEmails ? ", and notification emails will be queued." : "."}`}
+        description={`Are you sure you want to release ${pendingInReleaseCategory.length} decisions? Once released, decisions become visible to authors in their portal and can no longer be changed${sendEmails ? ", and the decision emails are sent now." : "."}`}
         confirmLabel="Confirm & Release"
+        loading={releasing}
         onConfirm={handleRelease}
       />
 

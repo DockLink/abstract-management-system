@@ -679,6 +679,11 @@ model EmailLog {
   body         String
   status       EmailDeliveryStatus @default(QUEUED)
   error        String?
+  /// Id returned by the email provider (Resend), for delivery tracing.
+  providerMessageId String?
+  /// Number of send attempts made (initial send + retries).
+  attempts     Int                 @default(0)
+  lastAttemptAt DateTime?
   sentAt       DateTime?
   createdAt    DateTime            @default(now())
 
@@ -689,5 +694,6 @@ model EmailLog {
   @@index([eventId])
   @@index([orgId])
   @@index([submissionId])
+  @@index([eventId, status])
   @@map("email_logs")
 }

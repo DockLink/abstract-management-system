@@ -6,7 +6,88 @@ import {
   SubmissionStatus,
 } from "@/app/generated/prisma/client";
 import { readDecisionSettings } from "./settings";
-import { getDecisionBoard } from "./board";
+import { getDecisionBoard, type DecisionBoardRow } from "./board";
+import { DecisionRuleError } from "./errors";
+import type { DecisionSettings } from "@/lib/validators/decisions";
+
+export type CutoffVerdict =
+  | { kind: "decide"; decision: DecisionOutcome; presentationType: PresentationTypeCode | null }
+  | { kind: "skip"; cause: "reviews" | "disputed"; reason: string }
+  | { kind: "unaffected"; reason: string | null };
+
+type CutoffRow = Pick<
+  DecisionBoardRow,
+  "status" | "decisionReleasedAt" | "decisionSource" | "decision" | "scoreStats"
+>;
+
+/**
+ * DEC-03: provisional decision for one abstract from the score cut-offs.
+ * Manual decisions (the admin's override) and released decisions are kept.
+ */
+export function classifyByCutoff(
+  row: CutoffRow,
+  settings: Pick<
+    DecisionSettings,
+    "oralMinScore" | "posterMinScore" | "belowCutoff" | "minCompletedReviews" | "skipDisputed"
+  >,
+): CutoffVerdict {
+  const decidable: SubmissionStatus[] = [
+    SubmissionStatus.SUBMITTED,
+    SubmissionStatus.UNDER_REVIEW,
+    SubmissionStatus.WAITLISTED,
+  ];
+  if (!decidable.includes(row.status) || row.decisionReleasedAt) {
+    return { kind: "unaffected", reason: null };
+  }
+  if (row.decision && row.decisionSource === DecisionSource.MANUAL) {
+    return { kind: "unaffected", reason: "Manual decision kept" };
+  }
+  const { completedReviews, isDisputed, weightedAverageScore: score } = row.scoreStats;
+  if (completedReviews < settings.minCompletedReviews) {
+    return {
+      kind: "skip",
+      cause: "reviews",
+      reason: `Fewer than ${settings.minCompletedReviews} reviews (${completedReviews})`,
+    };
+  }
+  if (settings.skipDisputed && isDisputed) {
+    return { kind: "skip", cause: "disputed", reason: "Reviewers disagree by more than the set gap" };
+  }
+  if (settings.oralMinScore != null && score >= settings.oralMinScore) {
+    return { kind: "decide", decision: DecisionOutcome.ACCEPT_ORAL, presentationType: PresentationTypeCode.ORAL };
+  }
+  if (settings.posterMinScore != null && score >= settings.posterMinScore) {
+    return { kind: "decide", decision: DecisionOutcome.ACCEPT_POSTER, presentationType: PresentationTypeCode.POSTER };
+  }
+  if (settings.belowCutoff === "WAITLIST") {
+    return { kind: "decide", decision: DecisionOutcome.WAITLIST, presentationType: null };
+  }
+  if (settings.belowCutoff === "REJECT") {
+    return { kind: "decide", decision: DecisionOutcome.REJECT, presentationType: null };
+  }
+  return { kind: "unaffected", reason: null };
+}
+
+function changeFor(
+  row: DecisionBoardRow,
+  provisionalDecision: DecisionOutcome | null,
+  presentationType: PresentationTypeCode | null,
+  skipReason: string | null,
+): CutoffChange {
+  return {
+    submissionId: row.id,
+    refNo: row.refNo,
+    title: row.title,
+    categoryName: row.categoryName,
+    score: row.scoreStats.weightedAverageScore,
+    reviewCount: row.scoreStats.completedReviews,
+    currentDecision: row.decision,
+    provisionalDecision,
+    presentationType,
+    isDisputed: row.scoreStats.isDisputed,
+    skipReason,
+  };
+}
 
 export interface CutoffChange {
   submissionId: string;
@@ -56,6 +137,12 @@ export async function previewOrApplyCutoffs(
 
   const settings = readDecisionSettings(event);
   const { oralMinScore, posterMinScore, belowCutoff, minCompletedReviews, skipDisputed } = settings;
+  if (oralMinScore == null && posterMinScore == null) {
+    throw new DecisionRuleError("Set an oral or poster cut-off score first.");
+  }
+  if (oralMinScore != null && posterMinScore != null && posterMinScore > oralMinScore) {
+    throw new DecisionRuleError("The poster cut-off cannot be higher than the oral cut-off.");
+  }
 
   const board = await getDecisionBoard(
     orgId,
@@ -80,104 +167,46 @@ export async function previewOrApplyCutoffs(
   }> = [];
 
   for (const row of board.rows) {
-    // Only apply cutoffs to decidable statuses (submitted, under_review, waitlisted)
-    if (
-      row.status !== SubmissionStatus.SUBMITTED &&
-      row.status !== SubmissionStatus.UNDER_REVIEW &&
-      row.status !== SubmissionStatus.WAITLISTED
-    ) {
+    const verdict = classifyByCutoff(row, settings);
+
+    if (verdict.kind === "unaffected") {
       unaffected++;
+      if (verdict.reason) {
+        changes.push(changeFor(row, null, null, verdict.reason));
+      }
+      continue;
+    }
+    if (verdict.kind === "skip") {
+      if (verdict.cause === "reviews") skippedReviews++;
+      else skippedDisputed++;
+      changes.push(changeFor(row, null, null, verdict.reason));
       continue;
     }
 
-    if (row.scoreStats.completedReviews < minCompletedReviews) {
-      skippedReviews++;
-      changes.push({
-        submissionId: row.id,
-        refNo: row.refNo,
-        title: row.title,
-        categoryName: row.categoryName,
-        score: row.scoreStats.weightedAverageScore,
-        reviewCount: row.scoreStats.completedReviews,
-        currentDecision: row.decision,
-        provisionalDecision: null,
-        presentationType: null,
-        isDisputed: row.scoreStats.isDisputed,
-        skipReason: `Fewer than ${minCompletedReviews} reviews (${row.scoreStats.completedReviews})`,
-      });
-      continue;
-    }
+    if (verdict.decision === DecisionOutcome.ACCEPT_ORAL) oralAssigned++;
+    else if (verdict.decision === DecisionOutcome.ACCEPT_POSTER) posterAssigned++;
+    else if (verdict.decision === DecisionOutcome.WAITLIST) waitlistAssigned++;
+    else if (verdict.decision === DecisionOutcome.REJECT) rejectAssigned++;
 
-    if (skipDisputed && row.scoreStats.isDisputed) {
-      skippedDisputed++;
-      changes.push({
-        submissionId: row.id,
-        refNo: row.refNo,
-        title: row.title,
-        categoryName: row.categoryName,
-        score: row.scoreStats.weightedAverageScore,
-        reviewCount: row.scoreStats.completedReviews,
-        currentDecision: row.decision,
-        provisionalDecision: null,
-        presentationType: null,
-        isDisputed: true,
-        skipReason: "Reviewers disagreed by more than threshold",
-      });
-      continue;
-    }
-
-    let provDecision: DecisionOutcome | null = null;
-    let provPresType: PresentationTypeCode | null = null;
-
-    const score = row.scoreStats.weightedAverageScore;
-
-    if (oralMinScore != null && score >= oralMinScore) {
-      provDecision = DecisionOutcome.ACCEPT_ORAL;
-      provPresType = PresentationTypeCode.ORAL;
-      oralAssigned++;
-    } else if (posterMinScore != null && score >= posterMinScore) {
-      provDecision = DecisionOutcome.ACCEPT_POSTER;
-      provPresType = PresentationTypeCode.POSTER;
-      posterAssigned++;
-    } else if (belowCutoff === "WAITLIST") {
-      provDecision = DecisionOutcome.WAITLIST;
-      waitlistAssigned++;
-    } else if (belowCutoff === "REJECT") {
-      provDecision = DecisionOutcome.REJECT;
-      rejectAssigned++;
-    } else {
-      unaffected++;
-    }
-
-    if (provDecision) {
-      changes.push({
-        submissionId: row.id,
-        refNo: row.refNo,
-        title: row.title,
-        categoryName: row.categoryName,
-        score,
-        reviewCount: row.scoreStats.completedReviews,
-        currentDecision: row.decision,
-        provisionalDecision: provDecision,
-        presentationType: provPresType,
-        isDisputed: row.scoreStats.isDisputed,
-        skipReason: null,
-      });
-
-      toUpdate.push({
-        id: row.id,
-        decision: provDecision,
-        presentationType: provPresType,
-      });
-    }
+    changes.push(changeFor(row, verdict.decision, verdict.presentationType, null));
+    toUpdate.push({
+      id: row.id,
+      decision: verdict.decision,
+      presentationType: verdict.presentationType,
+    });
   }
 
   if (mode === "apply" && toUpdate.length > 0) {
     const now = new Date();
     await prisma.$transaction(
       toUpdate.map((u) =>
-        prisma.submission.update({
-          where: { id: u.id },
+        // Re-check at write time: never overwrite a manual or released decision.
+        prisma.submission.updateMany({
+          where: {
+            id: u.id,
+            decisionReleasedAt: null,
+            OR: [{ decisionSource: null }, { decisionSource: DecisionSource.CUTOFF }],
+          },
           data: {
             decision: u.decision,
             presentationType: u.presentationType,

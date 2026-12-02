@@ -3,7 +3,7 @@ import {
   DecisionOutcome,
   DecisionSource,
 } from "@/app/generated/prisma/client";
-import { presentationTypeForDecision } from "./state-machine";
+import { DECIDABLE_STATUSES, presentationTypeForDecision } from "./state-machine";
 import type { DecisionAccess } from "./access";
 
 export async function setSubmissionsDecision(
@@ -21,6 +21,8 @@ export async function setSubmissionsDecision(
     orgId,
     eventId,
     deletedAt: null,
+    // Drafts, withdrawn and already-moved abstracts cannot take a decision.
+    status: { in: [...DECIDABLE_STATUSES] },
   };
 
   if (access.categoryIds !== null) {

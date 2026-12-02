@@ -7,6 +7,15 @@ const nextConfig: NextConfig = {
   },
   cacheComponents: true,
   partialPrefetching: true,
+  // DEC-10 abstract book PDF: pdfmake runs from node_modules and reads its
+  // bundled Roboto fonts from disk at runtime, so keep it unbundled and make
+  // sure the font files ship with the export route.
+  serverExternalPackages: ["pdfmake"],
+  outputFileTracingIncludes: {
+    "/api/v1/orgs/*/events/*/decisions/export/abstract-book": [
+      "./node_modules/pdfmake/fonts/Roboto/**/*",
+    ],
+  },
   env: {
     // Expose server Supabase vars to the browser client when NEXT_PUBLIC_* are unset
     NEXT_PUBLIC_SUPABASE_URL:

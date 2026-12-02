@@ -10,6 +10,9 @@ import { snapshotSubmission } from "@/lib/services/submissions/snapshot";
 import { generateRefNo } from "@/lib/services/submissions/ref-no";
 import { writeAuditLog } from "@/lib/services/events/audit";
 import { derivePortalState } from "@/lib/services/events/portal-state";
+import { canSubmitterEdit, editWindowClosedMessage } from "@/lib/services/submissions/edit-window";
+import { reopenReviewsForRevision } from "@/lib/services/decisions/revisions";
+import { resolveAppBaseUrl } from "@/lib/services/decisions/notify";
 import { countAbstractBodyWords, validateAbstractHtml } from "@/lib/html";
 import { checkSubmissionEligibility } from "@/lib/services/submissions/eligibility";
 import { sendSubmissionNotifications } from "@/lib/services/submissions/notifications";
@@ -58,24 +61,20 @@ export async function POST(request: Request, context: Ctx) {
         return unprocessable(`Cannot submit a submission in status: ${submission.status}`);
       }
 
-      // Non-admin: check submission window, personal extension, or active revision deadline
+      // Non-admin: call window, revision deadline (DEC-07) or personal extension (EVT-10)
       if (!isAdmin) {
-        const isRevision = submission.status === "REVISIONS_REQUESTED";
-        const hasValidRevisionDeadline =
-          isRevision && (!submission.revisionDueAt || new Date() <= submission.revisionDueAt);
-
-        if (!hasValidRevisionDeadline) {
-          const event = await prisma.event.findFirst({ where: { id: eventId, orgId, deletedAt: null } });
-          if (event) {
-            const portal = derivePortalState(event);
-            const extension = await prisma.deadlineExtension.findFirst({
-              where: { eventId, submitterUserId: auth.ctx.user.id, extendsUntil: { gt: new Date() } },
-            });
-            if (!portal.canSubmit && !extension) {
-              return unprocessable("The submission deadline has passed.");
-            }
-          }
-        }
+        const event = await prisma.event.findFirst({ where: { id: eventId, orgId, deletedAt: null } });
+        if (!event) return notFound("Event not found");
+        const extension = await prisma.deadlineExtension.findFirst({
+          where: { eventId, submitterUserId: auth.ctx.user.id, extendsUntil: { gt: new Date() } },
+        });
+        const allowed = canSubmitterEdit({
+          status: submission.status,
+          revisionDueAt: submission.revisionDueAt,
+          callIsOpen: derivePortalState(event).canSubmit,
+          hasExtension: !!extension,
+        });
+        if (!allowed) return unprocessable(editWindowClosedMessage(submission.status));
       }
 
       // 1. Basic validation: title, category
@@ -182,6 +181,23 @@ export async function POST(request: Request, context: Ctx) {
           refNo,
           wordCount: actualWordCount,
           submittedAt: new Date(),
+          // DEC-07: a resubmitted revision starts a new decision round.
+          ...(isRevision
+            ? {
+                decision: null,
+                decisionSource: null,
+                decisionNote: null,
+                decidedAt: null,
+                decidedById: null,
+                presentationType: null,
+                chairRecommendation: null,
+                chairRecommendedAt: null,
+                chairRecommendedById: null,
+                decisionReleasedAt: null,
+                reviewsReleased: false,
+                revisionDueAt: null,
+              }
+            : {}),
         },
         include: {
           authors: { orderBy: { sortOrder: "asc" } },
@@ -192,12 +208,20 @@ export async function POST(request: Request, context: Ctx) {
         affiliations: NonNullable<Awaited<ReturnType<typeof prisma.submissionAffiliation.findMany>>>;
       };
 
-      // DEC-07: Resubmitted revision returns to the same reviewers
+      // DEC-07: the resubmitted revision returns to the same reviewers, who are notified.
+      let reopenedReviews = 0;
       if (isRevision) {
-        await prisma.reviewAssignment.updateMany({
-          where: { submissionId, status: { not: "CONFLICT" } },
-          data: { status: "IN_PROGRESS" },
-        });
+        try {
+          const res = await reopenReviewsForRevision({
+            orgId,
+            eventId,
+            submissionId,
+            appBaseUrl: resolveAppBaseUrl(request),
+          });
+          reopenedReviews = res.reopened;
+        } catch (reopenErr) {
+          console.error("Failed to reopen reviews for revision:", reopenErr);
+        }
       }
 
       await writeAuditLog({
@@ -207,12 +231,17 @@ export async function POST(request: Request, context: Ctx) {
         action: "submission.submit",
         entity: "Submission",
         entityId: submissionId,
-        after: { status: "SUBMITTED", refNo, wordCount: actualWordCount },
+        after: {
+          status: "SUBMITTED",
+          refNo,
+          wordCount: actualWordCount,
+          ...(isRevision ? { revision: true, reopenedReviews, previousDecision: submission.decision } : {}),
+        },
       });
 
       // 11. Dispatch notifications (SUB-12 & SUB-17)
       try {
-        await sendSubmissionNotifications({ submissionId });
+        await sendSubmissionNotifications({ submissionId, baseUrl: resolveAppBaseUrl(request) });
       } catch (notifyErr) {
         console.error("Failed to send submission notifications:", notifyErr);
       }

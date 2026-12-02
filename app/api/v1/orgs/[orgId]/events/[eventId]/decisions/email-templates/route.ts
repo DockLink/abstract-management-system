@@ -3,7 +3,11 @@ import { ok, serverError } from "@/lib/api/response";
 import { requireAuth } from "@/lib/auth/supabase";
 import { requireEventAdmin } from "@/lib/auth/rbac";
 import { prisma } from "@/lib/db/prisma";
-import { DEFAULT_DECISION_TEMPLATES } from "@/lib/services/decisions/emails";
+import {
+  DECISION_MERGE_FIELDS,
+  DEFAULT_DECISION_TEMPLATES,
+  REVIEWER_MERGE_FIELDS,
+} from "@/lib/services/decisions/emails";
 
 type Ctx = { params: Promise<{ orgId: string; eventId: string }> };
 
@@ -27,6 +31,8 @@ export async function GET(request: Request, context: Ctx) {
       return {
         key: def.key,
         label: def.label,
+        audience: def.audience,
+        mergeFields: def.audience === "reviewer" ? REVIEWER_MERGE_FIELDS : DECISION_MERGE_FIELDS,
         subject: custom ? custom.subject : def.subject,
         body: custom ? custom.body : def.body,
         isCustomized: !!custom,

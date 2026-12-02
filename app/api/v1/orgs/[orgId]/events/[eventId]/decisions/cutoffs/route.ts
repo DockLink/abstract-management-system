@@ -1,11 +1,12 @@
 import { routeParams } from "@/lib/api/params";
 import { parseBody } from "@/lib/api/validate";
-import { ok, serverError } from "@/lib/api/response";
+import { ok, serverError, unprocessable } from "@/lib/api/response";
 import { requireAuth } from "@/lib/auth/supabase";
 import { requireEventAdmin } from "@/lib/auth/rbac";
 import { previewOrApplyCutoffs } from "@/lib/services/decisions/cutoffs";
 import { writeAuditLog } from "@/lib/services/events/audit";
 import { applyCutoffsSchema } from "@/lib/validators/decisions";
+import { isDecisionRuleError } from "@/lib/services/decisions/errors";
 
 type Ctx = { params: Promise<{ orgId: string; eventId: string }> };
 
@@ -24,13 +25,19 @@ export async function POST(request: Request, context: Ctx) {
 
     const body = parsed.data;
 
-    const result = await previewOrApplyCutoffs(
-      orgId,
-      eventId,
-      body.mode,
-      body.categoryId,
-      auth.ctx.user.id,
-    );
+    let result;
+    try {
+      result = await previewOrApplyCutoffs(
+        orgId,
+        eventId,
+        body.mode,
+        body.categoryId,
+        auth.ctx.user.id,
+      );
+    } catch (err) {
+      if (isDecisionRuleError(err)) return unprocessable(err.message);
+      throw err;
+    }
 
     if (body.mode === "apply") {
       await writeAuditLog({
